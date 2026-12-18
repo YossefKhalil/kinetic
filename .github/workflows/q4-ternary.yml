@@ -1,0 +1,57 @@
+name: Q4-Ternary KV
+
+on:
+  push:
+    branches: [q4-ternary-kv]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CUDA_VERSION: "12.8.1"
+
+jobs:
+  fmt:
+    name: format check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check
+
+  windows-cuda:
+    name: windows cuda build and tests
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+      - name: Clippy (kinetic-cuda and kinetic-cli)
+        shell: bash
+        run: |
+          cargo clippy --release --locked -p kinetic-cuda -p kinetic-cli --features cuda --all-targets -- -D warnings
+      - name: KV cache format tests (skip without a GPU)
+        shell: bash
+        run: |
+          cargo test --release --locked -p kinetic-cuda --test prefill q4_ternary -- --nocapture
+          cargo test --release --locked -p kinetic-cuda --test prefill q8_0 -- --nocapture
+          cargo test --release --locked -p kinetic-cuda --test prefill turbo4 -- --nocapture
+      - name: Build kinetic.exe
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          KINETIC_BUILD: q4-ternary
+        run: |
+          cargo build --release --locked -p kinetic-cli --no-default-features --features cuda
+          ./target/release/kinetic.exe --version
+          ./target/release/kinetic.exe serve --help > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kinetic-windows-x86_64-cuda-q4ternary
+          path: target/release/kinetic.exe
+          if-no-files-found: error

@@ -176,7 +176,7 @@ seeded answer is the same for the same seed.
 | `--cache-disk <GIB>` | disk space for states of earlier prompts [default: four times `--cache-memory` or its default, whichever is larger, but at most a quarter of the space free beside the cache's own files, or 2 when that is unknown] |
 | `--cache-spacing <N>` | tokens between the states Warm Start keeps inside a prompt on models with recurrent layers, a multiple of 32 up to 8192; closer resumes more prompts and takes more memory, and a GPU rounds it up to its prompt batch [default: 256] |
 | `--off <LIST>` | turn speed technologies off, comma-separated: `rad1`, `warm-start`, `zero-wait`, `shortlist`, `torque`, `convoy`; `coopmat` runs Vulkan prompts without the matrix units, as decoding does |
-| `--cache-type-k <f16\|q8_0>`, `--cache-type-v <f16\|q8_0>` | how the CUDA cache stores keys and values; `q8_0` takes about half the memory but changes outputs [default: f16]; see [Devices](devices.md#memory) |
+| `--cache-type-k <f16\|q8_0\|q4_0\|ternary\|turbo4>`, `--cache-type-v <f16\|q8_0\|q4_0\|ternary>` | how the CUDA cache stores keys and values; `q8_0` takes about half the memory of f16, `q4_0` about a quarter and `ternary` about a sixth, but all change outputs [default: f16]; `turbo4` stores keys only, rotated and quantized to TurboQuant's 4-bit codebook (about 0.52 of f16) and needs head dims of 128; see [Devices](devices.md#memory) |
 | `--rope-scaling <none\|linear\|yarn>` | rotary scaling for contexts longer than the model was trained on; overrides the file |
 | `--rope-scale <N>` | context stretch factor (`--rope-freq-scale` takes its inverse, as llama.cpp does) |
 | `--rope-freq-base <N>` | rotary base, for NTK-aware scaling |

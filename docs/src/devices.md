@@ -253,13 +253,20 @@ context may fit with `-c 8192`. Models with recurrent layers (Qwen3.5,
 LFM2, LFM3, Granite 4.0 H, Falcon-H1) need much less cache per token than
 pure transformers.
 
-**A quantized cache holds about twice the context.** On CUDA,
+**A quantized cache holds more context.** On CUDA,
 `--cache-type-k q8_0` and `--cache-type-v q8_0` (llama.cpp's `-ctk` and
 `-ctv`) store keys and values in blocks of 32 int8 values with one f16
-scale, 34 bytes where f16 takes 64. Every token stays in the cache, but its
-keys and values are rounded, so answers differ from the f16 cache's: close
-in quality, not identical, and never what the exactness checks compare
-against. It is off by default. The CPU and Vulkan paths ignore it.
+scale, 34 bytes where f16 takes 64. `q4_0` packs four bits per value (18
+bytes per block), and `ternary` stores -scale, 0 or scale in two bits per
+value (10 bytes per block); `--cache-type-k q4_0 --cache-type-v ternary`
+keeps keys at four bits and values ternary. `--cache-type-k turbo4`
+stores keys through TurboQuant's randomly signed Hadamard rotation and
+4-bit Lloyd-Max codebook (66 bytes per 128 values, a little over half of
+f16) and needs head dims of 128; it is for keys only. Every token stays in
+the cache, but its keys and values are rounded, so answers differ from the
+f16 cache's: close in quality for q8_0, coarser for the lower formats,
+not identical, and never what the exactness checks compare against. They
+are off by default. The CPU and Vulkan paths ignore them.
 
 **Warm Start keeps prompt states** in up to 1 GiB of RAM and 2 GiB on disk,
 under `--cache-dir` (by default `kinetic/warm` in `%LOCALAPPDATA%` on

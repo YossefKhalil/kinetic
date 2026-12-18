@@ -435,7 +435,8 @@ struct RuntimeArgs {
     #[arg(long, value_name = "GIB", value_parser = gib, conflicts_with = "no_prompt_cache")]
     cache_disk: Option<u64>,
     /// How the CUDA cache stores keys; q8_0 takes about half the memory of
-    /// f16 but rounds them, so outputs change
+    /// f16, q4_0 about a quarter, ternary about a sixth and turbo4 a little
+    /// over half, but all round them, so outputs change
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_k: CacheType,
     /// How the CUDA cache stores values, as --cache-type-k
@@ -554,6 +555,12 @@ enum CacheType {
     F16,
     #[value(name = "q8_0")]
     Q8_0,
+    #[value(name = "q4_0")]
+    Q4_0,
+    Ternary,
+    /// TurboQuant's rotated 4-bit keys; keys only.
+    #[value(name = "turbo4")]
+    Turbo4,
 }
 
 /// How several GPUs divide a model, as llama.cpp's --split-mode.
@@ -570,6 +577,9 @@ impl From<CacheType> for kinetic_cuda::KvType {
         match t {
             CacheType::F16 => kinetic_cuda::KvType::F16,
             CacheType::Q8_0 => kinetic_cuda::KvType::Q8_0,
+            CacheType::Q4_0 => kinetic_cuda::KvType::Q4_0,
+            CacheType::Ternary => kinetic_cuda::KvType::Ternary,
+            CacheType::Turbo4 => kinetic_cuda::KvType::Turbo4,
         }
     }
 }
@@ -1222,6 +1232,9 @@ fn gpu_context(model: &Model, header: &Gguf, runtime: &RuntimeArgs, wanted: usiz
     let share = |t: CacheType| match t {
         CacheType::F16 => 0.5,
         CacheType::Q8_0 => 34.0 / 128.0,
+        CacheType::Q4_0 => 18.0 / 128.0,
+        CacheType::Ternary => 10.0 / 128.0,
+        CacheType::Turbo4 => 66.0 / 128.0,
     };
     let share = (share(runtime.cache_type_k) + share(runtime.cache_type_v)) / 2.0;
     let fixed = model.state_bytes(0) as u64;

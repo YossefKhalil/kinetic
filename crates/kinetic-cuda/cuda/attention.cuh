@@ -59,9 +59,12 @@ struct AttnArgs {
     const float* q_bias;
     const float* k_bias;
     const float* v_bias;
-    // One f16 scale per 32 cached values of a q8_0 cache, or null.
+    // One f16 scale per 32 cached values of a quantized cache, or null.
     __half* k_scale;
     __half* v_scale;
+    // Cache formats: 0 f16, 1 q8_0, 2 q4_0, 3 ternary, 4 turbo4 keys.
+    unsigned k_format;
+    unsigned v_format;
     // (time, row, column) rotary positions per token, pair j turning by the
     // (j % 3)-th, or null to turn every pair by the cache position.
     const unsigned* grid;
@@ -132,25 +135,140 @@ __device__ __forceinline__ unsigned attn_start(const AttnArgs& a, unsigned pos) 
     return a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
 }
 
-// Stores element `at` of a cache. A q8_0 cache keeps a block of 32 values,
-// one warp's, as int8 multiples of an f16 scale: the largest magnitude over
-// 127.
-__device__ __forceinline__ void attn_store(void* cache, __half* scale, size_t at, float x) {
-    if (!scale) {
+// The 16 Lloyd-Max centroids of TurboQuant's 4-bit codebook for the
+// coordinates of a unit-length vector after its rotation, and the midpoints
+// between them.
+__device__ float TURBO_C4[16] = {
+    -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
+    0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
+};
+__device__ float TURBO_M4[15] = {
+    -0.212203f, -0.162947f, -0.127026f, -0.097164f, -0.070671f, -0.046174f, -0.022824f, 0.0f,
+    0.022824f,  0.046174f,  0.070671f,  0.097164f,  0.127026f,  0.162947f,  0.212203f,
+};
+
+// The sign of coordinate `i` of a turbo4 block: a fixed pseudo-random
+// pattern, so queries and keys turn by the same transform.
+__device__ __forceinline__ float turbo_sign(unsigned i) {
+    unsigned x = i * 0x9E3779B1u + 0x85EBCA6Bu;
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return (x & 1u) ? -1.0f : 1.0f;
+}
+
+// The code of the nearest 4-bit centroid to `v`.
+__device__ __forceinline__ unsigned turbo_quantize(float v) {
+    unsigned c = 0;
+    while (c < 15 && !(v < __ldg(&TURBO_M4[c]))) ++c;
+    return c;
+}
+
+// Turns each block of 128 values of `x` by the orthonormal, randomly signed
+// Hadamard transform turbo4 keys and queries share. Every thread of the
+// block calls it; `x` holds `hd` values and hd is a multiple of 128.
+__device__ __forceinline__ void turbo_rotate(float* x, unsigned hd) {
+    const unsigned i = threadIdx.x;
+    for (unsigned b = 0; b < hd; b += 128) {
+        float* block = x + b;
+        if (i < 128) block[i] *= turbo_sign(i);
+        __syncthreads();
+        for (unsigned step = 1; step < 128; step <<= 1) {
+            if (i < 128) {
+                const unsigned j = i ^ step;
+                if (j > i) {
+                    const float p = block[i], q = block[j];
+                    block[i] = p + q;
+                    block[j] = p - q;
+                }
+            }
+            __syncthreads();
+        }
+        if (i < 128) block[i] *= 0.08838834764831845f;  // 1 / sqrt(128)
+        __syncthreads();
+    }
+}
+
+// Stores element `i` of a rotated turbo4 key block: 4-bit codes packed two
+// per byte and the block's f16 norm, 66 bytes where f16 takes 256.
+__device__ __forceinline__ void turbo_store(void* cache, __half* norm, size_t at, float v,
+                                            unsigned i) {
+    float ss = v * v;
+#pragma unroll
+    for (unsigned o = WARP / 2; o > 0; o /= 2) ss += __shfl_xor_sync(FULL_MASK, ss, o);
+    __shared__ float warps[16];
+    if (i % WARP == 0) warps[i / WARP] = ss;
+    __syncthreads();
+    float sum = 0.0f;
+    const unsigned w0 = (i / 128) * (128 / WARP);
+#pragma unroll
+    for (unsigned w = 0; w < 128 / WARP; ++w) sum += warps[w0 + w];
+    const float d = sqrtf(sum);
+    const unsigned code = d != 0.0f ? turbo_quantize(v / d) : 8u;
+    const unsigned partner = __shfl_down_sync(FULL_MASK, code, 1);
+    if ((i & 1) == 0) {
+        static_cast<uint8_t*>(cache)[at / 2] =
+            static_cast<uint8_t>(code | (partner << 4));
+    }
+    if (i % 128 == 0) norm[at / 128] = __float2half(d);
+}
+
+// Stores element `at` of a cache. Quantized caches keep blocks of 32 values,
+// one warp's: q8_0 as int8 multiples of the largest magnitude over 127, q4_0
+// as packed offset nibbles times a scale of the largest magnitude over 7.5, and
+// ternary as packed two-bit codes (-1, 0, 1) times the mean magnitude.
+__device__ __forceinline__ void attn_store(void* cache, __half* scale, unsigned format, size_t at,
+                                           float x) {
+    if (format == 0) {
         static_cast<__half*>(cache)[at] = __float2half(x);
+        return;
+    }
+    const unsigned lane = threadIdx.x % WARP;
+    if (format == 3) {
+        float sum = fabsf(x);
+#pragma unroll
+        for (unsigned o = WARP / 2; o > 0; o /= 2)
+            sum += __shfl_xor_sync(FULL_MASK, sum, o);
+        const float d = __half2float(__float2half(sum / 32.0f));
+        const int t = d != 0.0f ? min(max(__float2int_rn(x / d), -1), 1) : 0;
+        const unsigned code = static_cast<unsigned>(t + 1);
+        const unsigned c1 = __shfl_sync(FULL_MASK, code, min(lane + 1, WARP - 1));
+        const unsigned c2 = __shfl_sync(FULL_MASK, code, min(lane + 2, WARP - 1));
+        const unsigned c3 = __shfl_sync(FULL_MASK, code, min(lane + 3, WARP - 1));
+        if ((lane & 3) == 0) {
+            static_cast<uint8_t*>(cache)[at / 4] =
+                static_cast<uint8_t>(code | (c1 << 2) | (c2 << 4) | (c3 << 6));
+        }
+        if (at % 32 == 0) scale[at / 32] = __float2half(d);
         return;
     }
     float amax = fabsf(x);
 #pragma unroll
     for (unsigned o = WARP / 2; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, o));
-    const float d = amax / 127.0f;
-    static_cast<int8_t*>(cache)[at] = static_cast<int8_t>(d != 0.0f ? __float2int_rn(x / d) : 0);
+    if (format == 1) {
+        const float d = __half2float(__float2half(amax / 127.0f));
+        static_cast<int8_t*>(cache)[at] =
+            static_cast<int8_t>(d != 0.0f ? __float2int_rn(x / d) : 0);
+        if (at % 32 == 0) scale[at / 32] = __float2half(d);
+        return;
+    }
+    const float d = __half2float(__float2half(amax / 7.5f));
+    const int q = d != 0.0f ? min(max(__float2int_rn(x / d + 7.5f), 0), 15) : 8;
+    const unsigned partner =
+        __shfl_sync(FULL_MASK, static_cast<unsigned>(q), min(lane + 1, WARP - 1));
+    if ((lane & 1) == 0) {
+        static_cast<uint8_t*>(cache)[at / 2] =
+            static_cast<uint8_t>(static_cast<unsigned>(q) | (partner << 4));
+    }
     if (at % 32 == 0) scale[at / 32] = __float2half(d);
 }
 
-// E consecutive values of a cache row as one lane loads them: f16, or q8_0
-// quants with the scale of their block.
-template <unsigned E, bool Q8>
+// E consecutive values of a cache row as one lane loads them: f16 when the
+// format is 0, or quantized codes with the scale of their block (1 q8_0,
+// 2 q4_0, 3 ternary).
+template <unsigned E, unsigned FORMAT>
 struct AttnRow {
     __half2 h[E / 2];
 
@@ -164,7 +282,7 @@ struct AttnRow {
 };
 
 template <unsigned E>
-struct AttnRow<E, true> {
+struct AttnRow<E, 1> {
     unsigned w[(E + 3) / 4];
     float d;
 
@@ -185,6 +303,71 @@ struct AttnRow<E, true> {
     __device__ __forceinline__ float2 pair(unsigned e) const {
         const unsigned word = w[e / 2] >> (16 * (e % 2));
         return make_float2(d * static_cast<int8_t>(word), d * static_cast<int8_t>(word >> 8));
+    }
+};
+
+template <unsigned E>
+struct AttnRow<E, 2> {
+    unsigned w[(E + 3) / 4];
+    float d;
+
+    __device__ __forceinline__ void load(const void* cache, const __half* scale, size_t at) {
+        const uint8_t* p = static_cast<const uint8_t*>(cache) + at / 2;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(w);
+#pragma unroll
+        for (unsigned i = 0; i < E / 2; ++i) dst[i] = p[i];
+        d = __half2float(scale[at / 32]);
+    }
+
+    __device__ __forceinline__ float2 pair(unsigned e) const {
+        const unsigned word = w[e / 2] >> (8 * (e % 2));
+        const unsigned lo = word & 0x0fu;
+        const unsigned hi = (word >> 4) & 0x0fu;
+        return make_float2(d * (static_cast<float>(lo) - 7.5f),
+                           d * (static_cast<float>(hi) - 7.5f));
+    }
+};
+
+template <unsigned E>
+struct AttnRow<E, 3> {
+    unsigned w[(E + 3) / 4];
+    float d;
+
+    __device__ __forceinline__ void load(const void* cache, const __half* scale, size_t at) {
+        const uint8_t* p = static_cast<const uint8_t*>(cache) + at / 4;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(w);
+#pragma unroll
+        for (unsigned i = 0; i < (E + 3) / 4; ++i) dst[i] = p[i];
+        d = __half2float(scale[at / 32]);
+    }
+
+    __device__ __forceinline__ float2 pair(unsigned e) const {
+        const unsigned word = w[e / 4] >> (8 * (e % 4));
+        const int lo = static_cast<int>(word & 0x03u) - 1;
+        const int hi = static_cast<int>((word >> 2) & 0x03u) - 1;
+        return make_float2(d * static_cast<float>(lo), d * static_cast<float>(hi));
+    }
+};
+
+// turbo4: a block of 128 values as 64 code bytes, each two 4-bit codebook
+// indices, times the block's f16 norm.
+template <unsigned E>
+struct AttnRow<E, 4> {
+    unsigned w[(E + 7) / 8];
+    float d;
+
+    __device__ __forceinline__ void load(const void* cache, const __half* norm, size_t at) {
+        const uint8_t* p = static_cast<const uint8_t*>(cache) + at / 2;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(w);
+#pragma unroll
+        for (unsigned i = 0; i < E / 2; ++i) dst[i] = p[i];
+        d = __half2float(norm[at / 128]);
+    }
+
+    __device__ __forceinline__ float2 pair(unsigned e) const {
+        const unsigned byte = reinterpret_cast<const uint8_t*>(w)[e];
+        return make_float2(d * __ldg(&TURBO_C4[byte & 0x0f]),
+                           d * __ldg(&TURBO_C4[byte >> 4]));
     }
 };
 
@@ -246,16 +429,32 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
         v = i == lo ? x0 * c - x1 * s : x0 * s + x1 * c;
     }
     if (norm && a.norm_after_rope) v = attn_head_norm(a, v, norm[i]);
+    // Every thread is done reading `rotated` for the turn above; turbo4
+    // reuses it to turn queries and keys.
+    __syncthreads();
     if (is_q) {
+        if (a.k_format == 4) {
+            rotated[i] = v;
+            __syncthreads();
+            turbo_rotate(rotated, hd);
+            v = rotated[i];
+        }
         a.q[t * a.q_stride + h * a.q_head_stride + i] = v;
         return;
     }
     const size_t at = static_cast<size_t>(attn_slot(a, pos)) * kv_dim + kvh * hd + i;
-    attn_store(a.k_cache, a.k_scale, at, v);
     float value = a.v[t * kv_dim + kvh * hd + i];
     if (a.v_bias) value += a.v_bias[kvh * hd + i];
     if (a.v_norm) value = attn_head_norm(a, value, 1.0f);
-    attn_store(a.v_cache, a.v_scale, at, value);
+    attn_store(a.v_cache, a.v_scale, a.v_format, at, value);
+    if (a.k_format == 4) {
+        rotated[i] = v;
+        __syncthreads();
+        turbo_rotate(rotated, hd);
+        turbo_store(a.k_cache, a.k_scale, at, rotated[i], i);
+    } else {
+        attn_store(a.k_cache, a.k_scale, a.k_format, at, v);
+    }
 }
 
 // Chunk `c` of token `t` for query heads h0..h0 + G, all on one warp. Stream
@@ -263,7 +462,7 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
 // own running max, weight sum and weighted values; the streams are merged in
 // order at the end. One step loads a position of every stream, so a warp has
 // ATTN_STREAMS rows in flight and its score reductions overlap.
-template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned HD, unsigned G, unsigned KM, unsigned VM>
 __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned chunk,
                                                unsigned c) {
     constexpr unsigned S = ATTN_STREAMS;
@@ -301,8 +500,8 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
     }
     const size_t col = static_cast<size_t>(kvh) * HD + lane * E;
     for (unsigned p0 = lo; p0 < hi; p0 += S) {
-        AttnRow<E, QK> kh[S];
-        AttnRow<E, QV> vh[S];
+        AttnRow<E, KM> kh[S];
+        AttnRow<E, VM> vh[S];
 #pragma unroll
         for (unsigned w = 0; w < S; ++w) {
             if constexpr (HD != E * WARP) {
@@ -389,7 +588,7 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
 // of them, and each of its warps the chunks warp + ATTN_WARPS * y,
 // warp + ATTN_WARPS * (y + gridDim.y), ...; every head's arithmetic is the
 // same whatever G and the grid.
-template <unsigned E, unsigned HD, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned HD, unsigned G, unsigned KM, unsigned VM>
 __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned blocks = a.n_head / G;
     const unsigned t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * G;
@@ -398,36 +597,54 @@ __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned warp = blockIdx.y * ATTN_WARPS + threadIdx.x / WARP, step = gridDim.y * ATTN_WARPS;
     if (a.chunks) {
         const unsigned* list = a.chunks + static_cast<size_t>(t) * (a.max_chunks + 1);
-        for (unsigned c = warp; c < list[0]; c += step) attn_chunk_one<E, HD, G, QK, QV>(a, t, h0, list[1 + c], c);
+        for (unsigned c = warp; c < list[0]; c += step) attn_chunk_one<E, HD, G, KM, VM>(a, t, h0, list[1 + c], c);
         return;
     }
     const unsigned first = attn_start(a, pos) / ATTN_CHUNK, last = pos / ATTN_CHUNK;
-    for (unsigned c = warp; first + c <= last; c += step) attn_chunk_one<E, HD, G, QK, QV>(a, t, h0, first + c, c);
+    for (unsigned c = warp; first + c <= last; c += step) attn_chunk_one<E, HD, G, KM, VM>(a, t, h0, first + c, c);
 }
 
-template <unsigned G, bool QK, bool QV>
+template <unsigned G, unsigned KM, unsigned VM>
 __device__ __forceinline__ void attn_chunk_dispatch(const AttnArgs& a) {
     switch (a.head_dim) {
-        case 64: attn_chunk_impl<2, 2 * WARP, G, QK, QV>(a); break;
-        case 128: attn_chunk_impl<4, 4 * WARP, G, QK, QV>(a); break;
-        case 256: attn_chunk_impl<8, 8 * WARP, G, QK, QV>(a); break;
-        default: attn_chunk_impl<16, 16 * WARP, G, QK, QV>(a); break;
+        case 64: attn_chunk_impl<2, 2 * WARP, G, KM, VM>(a); break;
+        case 128: attn_chunk_impl<4, 4 * WARP, G, KM, VM>(a); break;
+        case 256: attn_chunk_impl<8, 8 * WARP, G, KM, VM>(a); break;
+        default: attn_chunk_impl<16, 16 * WARP, G, KM, VM>(a); break;
     }
 }
 
-template <unsigned G, bool QK, bool QV>
+template <unsigned G, unsigned KM, unsigned VM>
 __device__ __forceinline__ void attn_chunk_96_dispatch(const AttnArgs& a) {
-    attn_chunk_impl<4, 96, G, QK, QV>(a);
+    attn_chunk_impl<4, 96, G, KM, VM>(a);
 }
 
 // grid (tokens * n_head / G, up to max_chunks / ATTN_WARPS), block
 // 32 * ATTN_WARPS; G divides the query heads per KV head.
 #define ATTN_CHUNK_KERNEL(NAME, G, DISPATCH)                                  \
     extern "C" __global__ void NAME(AttnArgs a) {                             \
-        if (a.k_scale && a.v_scale) DISPATCH<G, true, true>(a);                \
-        else if (a.k_scale) DISPATCH<G, true, false>(a);                       \
-        else if (a.v_scale) DISPATCH<G, false, true>(a);                       \
-        else DISPATCH<G, false, false>(a);                                     \
+        switch (a.k_format * 4 + a.v_format) {                                \
+            case 0: DISPATCH<G, 0, 0>(a); break;                              \
+            case 1: DISPATCH<G, 0, 1>(a); break;                              \
+            case 2: DISPATCH<G, 0, 2>(a); break;                              \
+            case 3: DISPATCH<G, 0, 3>(a); break;                              \
+            case 4: DISPATCH<G, 1, 0>(a); break;                              \
+            case 5: DISPATCH<G, 1, 1>(a); break;                              \
+            case 6: DISPATCH<G, 1, 2>(a); break;                              \
+            case 7: DISPATCH<G, 1, 3>(a); break;                              \
+            case 8: DISPATCH<G, 2, 0>(a); break;                              \
+            case 9: DISPATCH<G, 2, 1>(a); break;                              \
+            case 10: DISPATCH<G, 2, 2>(a); break;                             \
+            case 11: DISPATCH<G, 2, 3>(a); break;                             \
+            case 12: DISPATCH<G, 3, 0>(a); break;                             \
+            case 13: DISPATCH<G, 3, 1>(a); break;                             \
+            case 14: DISPATCH<G, 3, 2>(a); break;                             \
+            case 15: DISPATCH<G, 3, 3>(a); break; \
+            case 16: DISPATCH<G, 4, 0>(a); break; \
+            case 17: DISPATCH<G, 4, 1>(a); break; \
+            case 18: DISPATCH<G, 4, 2>(a); break; \
+            default: DISPATCH<G, 4, 3>(a); break;                             \
+        }                                                                     \
     }
 
 ATTN_CHUNK_KERNEL(attn_chunk_1, 1, attn_chunk_dispatch)

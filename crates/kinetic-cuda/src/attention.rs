@@ -234,16 +234,60 @@ pub enum KvType {
     /// q8_0: blocks of 32 int8 values times an f16 scale, 34 bytes where f16
     /// takes 64. Attention then reads rounded values, so outputs change.
     Q8_0,
+    /// q4_0: blocks of 32 values as packed 4-bit codes times an f16 scale,
+    /// 18 bytes where f16 takes 64. Code c represents (c - 7.5) scales, so
+    /// the most positive and negative values in a block round-trip exactly.
+    Q4_0,
+    /// Ternary: blocks of 32 values as -scale, 0 or scale, packed two bits
+    /// per value (an unused fourth code is never written), 10 bytes where
+    /// f16 takes 64. The scale is the block's mean magnitude.
+    Ternary,
+    /// turbo4: TurboQuant's 4-bit keys. Each 128-value key head is rotated by
+    /// a fixed Hadamard transform, normalized to unit length, quantized to a
+    /// 16-entry Lloyd-Max codebook and stored as 64 code bytes plus the f16
+    /// norm: 66 bytes where f16 takes 256. Queries are rotated the same way
+    /// in attention, so their scores are the ones of the f16 keys; only keys
+    /// use it (values would need their outputs rotated back).
+    Turbo4,
 }
 
-/// Values per q8_0 block; head sizes are multiples of it.
-const Q8_BLOCK: usize = 32;
+/// Values per quantized block; head sizes are multiples of it.
+const BLOCK: usize = 32;
+
+/// The 16 Lloyd-Max centroids of TurboQuant's 4-bit codebook for the
+/// coordinates of a unit-length vector after its rotation.
+const TURBO_C4: [f32; 16] = [
+    -0.241529, -0.182877, -0.143016, -0.111036, -0.083292, -0.058050, -0.034299, -0.011349,
+    0.011349, 0.034299, 0.058050, 0.083292, 0.111036, 0.143016, 0.182877, 0.241529,
+];
+/// The midpoints between those centroids.
+const TURBO_M4: [f32; 15] = [
+    -0.212203, -0.162947, -0.127026, -0.097164, -0.070671, -0.046174, -0.022824, 0.0,
+    0.022824, 0.046174, 0.070671, 0.097164, 0.127026, 0.162947, 0.212203,
+];
+
+/// The code of the nearest 4-bit centroid to `v`.
+fn turbo_quantize(v: f32) -> u8 {
+    TURBO_M4.iter().position(|&m| v < m).unwrap_or(15) as u8
+}
 
 enum Store {
     F16(DeviceBuffer<u16>),
     Q8_0 {
         quants: DeviceBuffer<i8>,
         scales: DeviceBuffer<u16>,
+    },
+    Q4_0 {
+        quants: DeviceBuffer<u8>,
+        scales: DeviceBuffer<u16>,
+    },
+    Ternary {
+        quants: DeviceBuffer<u8>,
+        scales: DeviceBuffer<u16>,
+    },
+    Turbo4 {
+        quants: DeviceBuffer<u8>,
+        norms: DeviceBuffer<u16>,
     },
 }
 
@@ -253,9 +297,32 @@ impl Store {
             KvType::F16 => Store::F16(DeviceBuffer::new(ctx, len)?),
             KvType::Q8_0 => Store::Q8_0 {
                 quants: DeviceBuffer::new(ctx, len)?,
-                scales: DeviceBuffer::new(ctx, len / Q8_BLOCK)?,
+                scales: DeviceBuffer::new(ctx, len / BLOCK)?,
+            },
+            KvType::Q4_0 => Store::Q4_0 {
+                quants: DeviceBuffer::new(ctx, len / 2)?,
+                scales: DeviceBuffer::new(ctx, len / BLOCK)?,
+            },
+            KvType::Ternary => Store::Ternary {
+                quants: DeviceBuffer::new(ctx, len / 4)?,
+                scales: DeviceBuffer::new(ctx, len / BLOCK)?,
+            },
+            KvType::Turbo4 => Store::Turbo4 {
+                quants: DeviceBuffer::new(ctx, len / 2)?,
+                norms: DeviceBuffer::new(ctx, len / 128)?,
             },
         })
+    }
+
+    /// The format number the attention kernels switch on.
+    fn format(&self) -> u32 {
+        match self {
+            Store::F16(_) => 0,
+            Store::Q8_0 { .. } => 1,
+            Store::Q4_0 { .. } => 2,
+            Store::Ternary { .. } => 3,
+            Store::Turbo4 { .. } => 4,
+        }
     }
 
     /// The values and the scales, 0 for f16.
@@ -263,6 +330,9 @@ impl Store {
         match self {
             Store::F16(v) => (v.device_ptr(), 0),
             Store::Q8_0 { quants, scales } => (quants.device_ptr(), scales.device_ptr()),
+            Store::Q4_0 { quants, scales } => (quants.device_ptr(), scales.device_ptr()),
+            Store::Ternary { quants, scales } => (quants.device_ptr(), scales.device_ptr()),
+            Store::Turbo4 { quants, norms } => (quants.device_ptr(), norms.device_ptr()),
         }
     }
 
@@ -270,6 +340,9 @@ impl Store {
         match self {
             Store::F16(v) => 2 * v.len(),
             Store::Q8_0 { quants, scales } => quants.len() + 2 * scales.len(),
+            Store::Q4_0 { quants, scales } => quants.len() + 2 * scales.len(),
+            Store::Ternary { quants, scales } => quants.len() + 2 * scales.len(),
+            Store::Turbo4 { quants, norms } => quants.len() + 2 * norms.len(),
         }
     }
 
@@ -280,10 +353,23 @@ impl Store {
                 quants.zero()?;
                 scales.zero()
             }
+            Store::Q4_0 { quants, scales } => {
+                quants.zero()?;
+                scales.zero()
+            }
+            Store::Ternary { quants, scales } => {
+                quants.zero()?;
+                scales.zero()
+            }
+            Store::Turbo4 { quants, norms } => {
+                quants.zero()?;
+                norms.zero()
+            }
         }
     }
 
-    /// Values `start..start + out.len()`; `start` is a multiple of 32.
+    /// Values `start..start + out.len()`; `start` is a multiple of 32 (of 128
+    /// for turbo4, whose norm spans that block).
     fn save(&self, start: usize, out: &mut [f32]) -> Result<()> {
         match self {
             Store::F16(v) => {
@@ -295,13 +381,64 @@ impl Store {
             }
             Store::Q8_0 { quants, scales } => {
                 let mut q = vec![0; out.len()];
-                let mut d = vec![0; out.len() / Q8_BLOCK];
+                let mut d = vec![0; out.len() / BLOCK];
                 quants.copy_range_to(start, &mut q)?;
-                scales.copy_range_to(start / Q8_BLOCK, &mut d)?;
-                for ((out, q), d) in out.chunks_mut(Q8_BLOCK).zip(q.chunks(Q8_BLOCK)).zip(d) {
+                scales.copy_range_to(start / BLOCK, &mut d)?;
+                for ((out, q), d) in out.chunks_mut(BLOCK).zip(q.chunks(BLOCK)).zip(d) {
                     let d = f16::from_bits(d).to_f32();
                     for (o, &q) in out.iter_mut().zip(q) {
                         *o = d * f32::from(q);
+                    }
+                }
+            }
+            Store::Q4_0 { quants, scales } => {
+                let mut q = vec![0; out.len() / 2];
+                let mut d = vec![0; out.len() / BLOCK];
+                quants.copy_range_to(start / 2, &mut q)?;
+                scales.copy_range_to(start / BLOCK, &mut d)?;
+                for ((out, q), d) in out
+                    .chunks_mut(BLOCK)
+                    .zip(q.chunks(BLOCK / 2))
+                    .zip(d)
+                {
+                    let d = f16::from_bits(d).to_f32();
+                    for (o, &packed) in out.chunks_mut(2).zip(q.iter()) {
+                        o[0] = d * ((packed & 0x0f) as f32 - 7.5);
+                        o[1] = d * ((packed >> 4) as f32 - 7.5);
+                    }
+                }
+            }
+            Store::Ternary { quants, scales } => {
+                let mut q = vec![0; out.len() / 4];
+                let mut d = vec![0; out.len() / BLOCK];
+                quants.copy_range_to(start / 4, &mut q)?;
+                scales.copy_range_to(start / BLOCK, &mut d)?;
+                for ((out, q), d) in out
+                    .chunks_mut(BLOCK)
+                    .zip(q.chunks(BLOCK / 4))
+                    .zip(d)
+                {
+                    let d = f16::from_bits(d).to_f32();
+                    for (o, &packed) in out.chunks_mut(4).zip(q.iter()) {
+                        for (j, slot) in o.iter_mut().enumerate() {
+                            let code = (packed >> (2 * j)) & 0x03;
+                            *slot = d * f32::from(code as i32 - 1);
+                        }
+                    }
+                }
+            }
+            Store::Turbo4 { quants, norms } => {
+                // The cache holds rotated queries' domain: values come out
+                // as the codes decode them, and `KvCache` turns them back.
+                let mut q = vec![0; out.len() / 2];
+                let mut d = vec![0; out.len() / 128];
+                quants.copy_range_to(start / 2, &mut q)?;
+                norms.copy_range_to(start / 128, &mut d)?;
+                for ((out, q), d) in out.chunks_mut(128).zip(q.chunks(64)).zip(d) {
+                    let d = f16::from_bits(d).to_f32();
+                    for (o, &packed) in out.chunks_mut(2).zip(q.iter()) {
+                        o[0] = d * TURBO_C4[(packed & 0x0f) as usize];
+                        o[1] = d * TURBO_C4[(packed >> 4) as usize];
                     }
                 }
             }
@@ -319,8 +456,8 @@ impl Store {
             }
             Store::Q8_0 { quants, scales } => {
                 let mut q = vec![0; x.len()];
-                let mut d = vec![0; x.len() / Q8_BLOCK];
-                for ((x, q), d) in x.chunks(Q8_BLOCK).zip(q.chunks_mut(Q8_BLOCK)).zip(&mut d) {
+                let mut d = vec![0; x.len() / BLOCK];
+                for ((x, q), d) in x.chunks(BLOCK).zip(q.chunks_mut(BLOCK)).zip(&mut d) {
                     let scale = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
                     for (q, &x) in q.iter_mut().zip(x) {
                         *q = if scale == 0.0 {
@@ -332,7 +469,140 @@ impl Store {
                     *d = f16::from_f32(scale).to_bits();
                 }
                 quants.copy_range_from(start, &q)?;
-                scales.copy_range_from(start / Q8_BLOCK, &d)
+                scales.copy_range_from(start / BLOCK, &d)
+            }
+            Store::Q4_0 { quants, scales } => {
+                let mut q = vec![0; x.len() / 2];
+                let mut d = vec![0; x.len() / BLOCK];
+                for ((x, q), d) in x
+                    .chunks(BLOCK)
+                    .zip(q.chunks_mut(BLOCK / 2))
+                    .zip(&mut d)
+                {
+                    let scale = f16::from_f32(
+                        x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 7.5,
+                    )
+                    .to_f32();
+                    *d = f16::from_f32(scale).to_bits();
+                    for (packed, pair) in q.iter_mut().zip(x.chunks(2)) {
+                        let code = |v: f32| {
+                            if scale == 0.0 {
+                                8u8
+                            } else {
+                                (v / scale + 7.5).round_ties_even().clamp(0.0, 15.0) as u8
+                            }
+                        };
+                        *packed = code(pair[0]) | (code(pair[1]) << 4);
+                    }
+                }
+                quants.copy_range_from(start / 2, &q)?;
+                scales.copy_range_from(start / BLOCK, &d)
+            }
+            Store::Ternary { quants, scales } => {
+                let mut q = vec![0; x.len() / 4];
+                let mut d = vec![0; x.len() / BLOCK];
+                for ((x, q), d) in x
+                    .chunks(BLOCK)
+                    .zip(q.chunks_mut(BLOCK / 4))
+                    .zip(&mut d)
+                {
+                    // A block already dequantized from this store holds only
+                    // -scale, 0 and scale; keep that scale, so a saved cache
+                    // loads back unchanged.
+                    let most = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let exact = x.iter().all(|&v| v == 0.0 || v.abs() == most);
+                    let scale = if exact {
+                        most
+                    } else {
+                        f16::from_f32(x.iter().map(|v| v.abs()).sum::<f32>() / BLOCK as f32)
+                            .to_f32()
+                    };
+                    *d = f16::from_f32(scale).to_bits();
+                    for (packed, quad) in q.iter_mut().zip(x.chunks(4)) {
+                        let mut byte = 0u8;
+                        for (j, &v) in quad.iter().enumerate() {
+                            let code = if scale == 0.0 {
+                                1u8
+                            } else {
+                                (v / scale).round_ties_even().clamp(-1.0, 1.0) as i32 + 1
+                            } as u8;
+                            byte |= code << (2 * j);
+                        }
+                        *packed = byte;
+                    }
+                }
+                quants.copy_range_from(start / 4, &q)?;
+                scales.copy_range_from(start / BLOCK, &d)
+            }
+            Store::Turbo4 { quants, norms } => {
+                // Values are already in the rotated domain, so they are
+                // normalized and quantized as they are.
+                let mut q = vec![0; x.len() / 2];
+                let mut d = vec![0; x.len() / 128];
+                for ((x, q), d) in x.chunks(128).zip(q.chunks_mut(64)).zip(&mut d) {
+                    let norm = f16::from_f32(
+                        x.iter().map(|v| v * v).sum::<f32>().sqrt(),
+                    )
+                    .to_f32();
+                    *d = f16::from_f32(norm).to_bits();
+                    for (packed, pair) in q.iter_mut().zip(x.chunks(2)) {
+                        let code = |v: f32| {
+                            if norm == 0.0 {
+                                8u8
+                            } else {
+                                turbo_quantize(v / norm)
+                            }
+                        };
+                        *packed = code(pair[0]) | (code(pair[1]) << 4);
+                    }
+                }
+                quants.copy_range_from(start / 2, &q)?;
+                norms.copy_range_from(start / 128, &d)
+            }
+        }
+    }
+}
+
+/// The sign of coordinate `i` of a turbo4 block, matching `turbo_sign` in
+/// attention.cuh.
+fn turbo_sign(i: u32) -> f32 {
+    let mut x = i.wrapping_mul(0x9E37_79B1).wrapping_add(0x85EB_CA6B);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    if x & 1 == 0 { 1.0 } else { -1.0 }
+}
+
+/// Turns each block of 128 values the way the CUDA `turbo_rotate` turns
+/// turbo4 keys and queries when `inverse` is false, and back when it is true.
+fn turbo_turn(x: &mut [f32], inverse: bool) {
+    for block in x.chunks_mut(128) {
+        if !inverse {
+            for (i, v) in block.iter_mut().enumerate() {
+                *v *= turbo_sign(i as u32);
+            }
+        }
+        let mut step = 1;
+        while step < 128 {
+            for pair in block.chunks_exact_mut(2 * step) {
+                let (lo, hi) = pair.split_at_mut(step);
+                for (a, b) in lo.iter_mut().zip(hi) {
+                    let (x, y) = (*a, *b);
+                    *a = x + y;
+                    *b = x - y;
+                }
+            }
+            step *= 2;
+        }
+        let norm = 1.0 / 128.0f32.sqrt();
+        for v in block.iter_mut() {
+            *v *= norm;
+        }
+        if inverse {
+            for (i, v) in block.iter_mut().enumerate() {
+                *v *= turbo_sign(i as u32);
             }
         }
     }
@@ -364,6 +634,15 @@ impl KvCache {
         v: KvType,
     ) -> Result<KvCache> {
         shape.check()?;
+        if v == KvType::Turbo4 {
+            return Err(Error::Shape("turbo4 stores keys only".into()));
+        }
+        if k == KvType::Turbo4 && !shape.head_dim.is_multiple_of(128) {
+            return Err(Error::Shape(format!(
+                "turbo4 needs head dims of 128, not {}",
+                shape.head_dim
+            )));
+        }
         if shape.window.is_some_and(|w| slots <= w) || u32::try_from(slots).is_err() {
             return Err(Error::Shape(format!(
                 "{slots} cache slots for a window of {:?}",
@@ -393,6 +672,9 @@ impl KvCache {
         let len = slots.len() * self.kv_dim;
         let (mut k, mut v) = (vec![0.0; len], vec![0.0; len]);
         self.k.save(slots.start * self.kv_dim, &mut k)?;
+        if matches!(self.k, Store::Turbo4 { .. }) {
+            turbo_turn(&mut k, true);
+        }
         self.v.save(slots.start * self.kv_dim, &mut v)?;
         Ok((k, v))
     }
@@ -405,8 +687,15 @@ impl KvCache {
 
     /// Writes keys and values from [`KvCache::save`] at slot `at` on.
     pub fn load(&mut self, at: usize, k: &[f32], v: &[f32]) -> Result<()> {
-        self.k.load(at * self.kv_dim, k)?;
-        self.v.load(at * self.kv_dim, v)
+        let start = at * self.kv_dim;
+        if matches!(self.k, Store::Turbo4 { .. }) {
+            let mut turned = k.to_vec();
+            turbo_turn(&mut turned, false);
+            self.k.load(start, &turned)?;
+        } else {
+            self.k.load(start, k)?;
+        }
+        self.v.load(start, v)
     }
 
     /// The device addresses of the keys and values of an f16 cache.
@@ -459,6 +748,8 @@ struct AttnArgs {
     v_bias: u64,
     k_scale: u64,
     v_scale: u64,
+    k_format: u32,
+    v_format: u32,
     grid: u64,
     v_norm: u32,
     keep: u64,
@@ -668,6 +959,8 @@ impl Kernels {
             v_bias: ptr(params.v_bias),
             k_scale,
             v_scale,
+            k_format: cache.k.format(),
+            v_format: cache.v.format(),
             grid: batch.grid_ptr(),
             v_norm: s.v_norm.into(),
             keep: io.keep.map_or(0, |k| k.blocks.device_ptr()),

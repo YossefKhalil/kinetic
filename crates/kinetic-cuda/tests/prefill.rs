@@ -242,6 +242,100 @@ fn q8_0_cache_saves_and_loads_unchanged() {
 }
 
 #[test]
+fn q4_ternary_cache_stays_close_to_f16() {
+    let Some(gpu) = large_batch_gpu() else { return };
+    for shape in [
+        attention_shape(256, None, true),
+        attention_shape(64, Some(40), false),
+    ] {
+        let exact = attention_outputs(&gpu, shape, [KvType::F16; 2], false, false);
+        for types in [
+            [KvType::Q4_0, KvType::Ternary],
+            [KvType::Q4_0, KvType::F16],
+            [KvType::F16, KvType::Ternary],
+        ] {
+            let steps = attention_outputs(&gpu, shape, types, false, false);
+            assert_close(&format!("{types:?} {shape:?}"), &steps, &exact, 0.35);
+            // the flash kernel widens quantized rows to f16 tiles
+            let batched = attention_outputs(&gpu, shape, types, true, false);
+            assert_close(
+                &format!("flash {types:?} {shape:?}"),
+                &batched,
+                &steps,
+                2e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn q4_ternary_cache_saves_and_loads_unchanged() {
+    let Some(gpu) = gpu() else { return };
+    let shape = attention_shape(128, None, false);
+    let slots = 8;
+    let len = slots * shape.n_head_kv * shape.head_dim;
+    let mut rng = Lcg(3);
+    let (k, v) = (random(&mut rng, len, 3.0), random(&mut rng, len, 0.5));
+    let mut cache = KvCache::with_types(
+        &gpu.ctx,
+        &shape,
+        slots,
+        KvType::Q4_0,
+        KvType::Ternary,
+    )
+    .unwrap();
+    cache.load(0, &k, &v).unwrap();
+    let (k1, v1) = cache.save(0..slots).unwrap();
+    cache.load(0, &k1, &v1).unwrap();
+    assert_eq!(cache.save(0..slots).unwrap(), (k1, v1));
+}
+
+#[test]
+fn turbo4_keys_stay_close_to_f16() {
+    let Some(gpu) = large_batch_gpu() else { return };
+    for shape in [
+        attention_shape(256, None, true),
+        attention_shape(128, None, false),
+    ] {
+        let exact = attention_outputs(&gpu, shape, [KvType::F16; 2], false, false);
+        for types in [
+            [KvType::Turbo4, KvType::F16],
+            [KvType::Turbo4, KvType::Q8_0],
+            [KvType::Turbo4, KvType::Ternary],
+        ] {
+            let steps = attention_outputs(&gpu, shape, types, false, false);
+            assert_close(&format!("{types:?} {shape:?}"), &steps, &exact, 0.35);
+            // the flash kernel widens turbo4 rows to f16 tiles
+            let batched = attention_outputs(&gpu, shape, types, true, false);
+            assert_close(
+                &format!("flash {types:?} {shape:?}"),
+                &batched,
+                &steps,
+                2e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn turbo4_cache_saves_and_loads_close() {
+    let Some(gpu) = gpu() else { return };
+    let shape = attention_shape(128, None, false);
+    let slots = 8;
+    let len = slots * shape.n_head_kv * shape.head_dim;
+    let mut rng = Lcg(5);
+    let (k, v) = (random(&mut rng, len, 3.0), random(&mut rng, len, 0.5));
+    let mut cache =
+        KvCache::with_types(&gpu.ctx, &shape, slots, KvType::Turbo4, KvType::F16).unwrap();
+    cache.load(0, &k, &v).unwrap();
+    let (k1, v1) = cache.save(0..slots).unwrap();
+    cache.load(0, &k1, &v1).unwrap();
+    let (k2, v2) = cache.save(0..slots).unwrap();
+    assert_close("turbo4 saved keys", &k2, &k1, 0.02);
+    assert_eq!(v2, v1);
+}
+
+#[test]
 fn chunked_delta_rule_matches_steps() {
     let Some(gpu) = large_batch_gpu() else { return };
     let shape = DeltaShape {
