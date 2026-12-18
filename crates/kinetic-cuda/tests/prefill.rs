@@ -276,14 +276,8 @@ fn q4_ternary_cache_saves_and_loads_unchanged() {
     let len = slots * shape.n_head_kv * shape.head_dim;
     let mut rng = Lcg(3);
     let (k, v) = (random(&mut rng, len, 3.0), random(&mut rng, len, 0.5));
-    let mut cache = KvCache::with_types(
-        &gpu.ctx,
-        &shape,
-        slots,
-        KvType::Q4_0,
-        KvType::Ternary,
-    )
-    .unwrap();
+    let mut cache =
+        KvCache::with_types(&gpu.ctx, &shape, slots, KvType::Q4_0, KvType::Ternary).unwrap();
     cache.load(0, &k, &v).unwrap();
     let (k1, v1) = cache.save(0..slots).unwrap();
     cache.load(0, &k1, &v1).unwrap();

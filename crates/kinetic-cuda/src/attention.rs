@@ -262,8 +262,8 @@ const TURBO_C4: [f32; 16] = [
 ];
 /// The midpoints between those centroids.
 const TURBO_M4: [f32; 15] = [
-    -0.212203, -0.162947, -0.127026, -0.097164, -0.070671, -0.046174, -0.022824, 0.0,
-    0.022824, 0.046174, 0.070671, 0.097164, 0.127026, 0.162947, 0.212203,
+    -0.212203, -0.162947, -0.127026, -0.097164, -0.070671, -0.046174, -0.022824, 0.0, 0.022824,
+    0.046174, 0.070671, 0.097164, 0.127026, 0.162947, 0.212203,
 ];
 
 /// The code of the nearest 4-bit centroid to `v`.
@@ -396,11 +396,7 @@ impl Store {
                 let mut d = vec![0; out.len() / BLOCK];
                 quants.copy_range_to(start / 2, &mut q)?;
                 scales.copy_range_to(start / BLOCK, &mut d)?;
-                for ((out, q), d) in out
-                    .chunks_mut(BLOCK)
-                    .zip(q.chunks(BLOCK / 2))
-                    .zip(d)
-                {
+                for ((out, q), d) in out.chunks_mut(BLOCK).zip(q.chunks(BLOCK / 2)).zip(d) {
                     let d = f16::from_bits(d).to_f32();
                     for (o, &packed) in out.chunks_mut(2).zip(q.iter()) {
                         o[0] = d * ((packed & 0x0f) as f32 - 7.5);
@@ -413,11 +409,7 @@ impl Store {
                 let mut d = vec![0; out.len() / BLOCK];
                 quants.copy_range_to(start / 4, &mut q)?;
                 scales.copy_range_to(start / BLOCK, &mut d)?;
-                for ((out, q), d) in out
-                    .chunks_mut(BLOCK)
-                    .zip(q.chunks(BLOCK / 4))
-                    .zip(d)
-                {
+                for ((out, q), d) in out.chunks_mut(BLOCK).zip(q.chunks(BLOCK / 4)).zip(d) {
                     let d = f16::from_bits(d).to_f32();
                     for (o, &packed) in out.chunks_mut(4).zip(q.iter()) {
                         for (j, slot) in o.iter_mut().enumerate() {
@@ -474,15 +466,9 @@ impl Store {
             Store::Q4_0 { quants, scales } => {
                 let mut q = vec![0; x.len() / 2];
                 let mut d = vec![0; x.len() / BLOCK];
-                for ((x, q), d) in x
-                    .chunks(BLOCK)
-                    .zip(q.chunks_mut(BLOCK / 2))
-                    .zip(&mut d)
-                {
-                    let scale = f16::from_f32(
-                        x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 7.5,
-                    )
-                    .to_f32();
+                for ((x, q), d) in x.chunks(BLOCK).zip(q.chunks_mut(BLOCK / 2)).zip(&mut d) {
+                    let scale =
+                        f16::from_f32(x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 7.5).to_f32();
                     *d = f16::from_f32(scale).to_bits();
                     for (packed, pair) in q.iter_mut().zip(x.chunks(2)) {
                         let code = |v: f32| {
@@ -501,11 +487,7 @@ impl Store {
             Store::Ternary { quants, scales } => {
                 let mut q = vec![0; x.len() / 4];
                 let mut d = vec![0; x.len() / BLOCK];
-                for ((x, q), d) in x
-                    .chunks(BLOCK)
-                    .zip(q.chunks_mut(BLOCK / 4))
-                    .zip(&mut d)
-                {
+                for ((x, q), d) in x.chunks(BLOCK).zip(q.chunks_mut(BLOCK / 4)).zip(&mut d) {
                     // A block already dequantized from this store holds only
                     // -scale, 0 and scale; keep that scale, so a saved cache
                     // loads back unchanged.
@@ -540,10 +522,7 @@ impl Store {
                 let mut q = vec![0; x.len() / 2];
                 let mut d = vec![0; x.len() / 128];
                 for ((x, q), d) in x.chunks(128).zip(q.chunks_mut(64)).zip(&mut d) {
-                    let norm = f16::from_f32(
-                        x.iter().map(|v| v * v).sum::<f32>().sqrt(),
-                    )
-                    .to_f32();
+                    let norm = f16::from_f32(x.iter().map(|v| v * v).sum::<f32>().sqrt()).to_f32();
                     *d = f16::from_f32(norm).to_bits();
                     for (packed, pair) in q.iter_mut().zip(x.chunks(2)) {
                         let code = |v: f32| {
@@ -572,7 +551,11 @@ fn turbo_sign(i: u32) -> f32 {
     x ^= x >> 15;
     x = x.wrapping_mul(0x846C_A68B);
     x ^= x >> 16;
-    if x & 1 == 0 { 1.0 } else { -1.0 }
+    if x & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
 }
 
 /// Turns each block of 128 values the way the CUDA `turbo_rotate` turns
